@@ -2,20 +2,18 @@
 #SingleInstance Force
 
 ; ==============================================================================
-; 1. 菜单配置中心（后续新增功能，在此处加一行即可）
+; 1. 菜单配置中心
 ; ==============================================================================
 
 global ToolsMenu := Menu()
+global g_TargetHwnd := 0  ; 记录鼠标呼出菜单时锁定的目标窗口句柄
 
 ; 菜单绑定列表
 ToolsMenu.Add("📋 复制纯文件名`tCtrl+Alt+Z", (*) => Action_CopyFileName())
 ToolsMenu.Add("📦 运行 Repomix`tCtrl+Alt+R",  (*) => Action_RunRepomix())
-
-; ------------------------------------------------------------------------------
-; 【后续扩展占位】未来若要增加新工具，直接取消注释并绑定新函数：
-; ToolsMenu.Add() ; 分割线
-; ToolsMenu.Add("🚀 你的新功能名称", (*) => Action_YourNewFeature())
-; ------------------------------------------------------------------------------
+ToolsMenu.Add() ; 分割线
+ToolsMenu.Add("⚡ 打开 PowerShell`tCtrl+Alt+P", (*) => Action_OpenPowerShell())
+ToolsMenu.Add("💻 打开 CMD`tCtrl+Alt+C",        (*) => Action_OpenCMD())
 
 
 ; ==============================================================================
@@ -25,40 +23,54 @@ ToolsMenu.Add("📦 运行 Repomix`tCtrl+Alt+R",  (*) => Action_RunRepomix())
 ; 仅在资源管理器及桌面环境中生效
 #HotIf WinActive("ahk_class CabinetWClass") or WinActive("ahk_class ExploreWClass") or WinActive("ahk_class Progman") or WinActive("ahk_class WorkerW")
 
-; --- 呼出菜单：Alt + 鼠标右键 ---
-!RButton::ShowToolsMenu()
+; --- 呼出菜单：鼠标滚轮中键单击 ---
+MButton::ShowToolsMenu()
 
 ; --- 独立直达快捷键 ---
-^!z::Action_CopyFileName() ; Ctrl + Alt + Z
-^!r::Action_RunRepomix()    ; Ctrl + Alt + R
+^!z::Action_CopyFileName()    ; Ctrl + Alt + Z
+^!r::Action_RunRepomix()      ; Ctrl + Alt + R
+^!p::Action_OpenPowerShell()  ; Ctrl + Alt + P -> 唤起 PowerShell
+^!c::Action_OpenCMD()         ; Ctrl + Alt + C -> 唤起 CMD
 
 #HotIf
 
 
 ; ==============================================================================
-; 3. 菜单与窗口调度（解决多窗口/焦点错位问题）
+; 3. 菜单与窗口调度
 ; ==============================================================================
 
 /**
- * 弹出菜单前强制激活鼠标所在的窗口，确保获取到正确的窗口路径
+ * 弹出菜单前强制激活并锁定鼠标所在的窗口
  */
 ShowToolsMenu() {
+    KeyWait "MButton"
+
     MouseGetPos ,, &hoverHwnd
     if hoverHwnd && (WinGetClass(hoverHwnd) ~= "CabinetWClass|ExploreWClass|Progman|WorkerW") {
         WinActivate("ahk_id " hoverHwnd)
+        WinWaitActive("ahk_id " hoverHwnd,, 0.5) ; 显式等待窗口就绪，避免异步焦点延迟
+        global g_TargetHwnd := hoverHwnd
+    } else {
+        global g_TargetHwnd := WinActive("A")
     }
+
     ToolsMenu.Show()
+    global g_TargetHwnd := 0 ; 菜单执行完毕后重置锁定的句柄
 }
 
 
 ; ==============================================================================
-; 4. 功能动作层（每个功能一个独立函数）
+; 4. 功能动作层
 ; ==============================================================================
 
 /**
  * 功能 1：复制当前选中文件的纯文件名
  */
-Action_CopyFileName() {
+Action_CopyFileName(targetHwnd := 0) {
+    hwnd := targetHwnd ? targetHwnd : (g_TargetHwnd ? g_TargetHwnd : WinActive("A"))
+    if hwnd
+        WinActivate("ahk_id " hwnd)
+
     A_Clipboard := ""
     Send "^+c" ; 模拟 Win11 路径复制
     
@@ -86,8 +98,9 @@ Action_CopyFileName() {
 /**
  * 功能 2：在目标窗口真实路径下运行 Repomix
  */
-Action_RunRepomix() {
-    targetDir := GetActiveExplorerPath()
+Action_RunRepomix(targetHwnd := 0) {
+    hwnd := targetHwnd ? targetHwnd : (g_TargetHwnd ? g_TargetHwnd : WinActive("A"))
+    targetDir := GetActiveExplorerPath(hwnd)
     if (targetDir == "") {
         ShowTip("⚠️ 无法识别当前资源管理器目录路径")
         return
@@ -95,17 +108,34 @@ Action_RunRepomix() {
 
     ShowTip("🚀 正在启动 Repomix...`n" targetDir)
     
-    ; 显式 cd 并执行命令
     cmd := 'powershell.exe -NoExit -Command "Set-Location \`"' targetDir '\`"; npx repomix --style markdown"'
     Run(cmd, targetDir)
 }
 
 /**
- * 【扩展模板】新增功能直接复制本函数修改
+ * 功能 3：在当前目录下唤起 PowerShell
  */
-Action_YourNewFeature() {
-    targetDir := GetActiveExplorerPath()
-    ShowTip("执行了新功能，目录：" targetDir)
+Action_OpenPowerShell(targetHwnd := 0) {
+    hwnd := targetHwnd ? targetHwnd : (g_TargetHwnd ? g_TargetHwnd : WinActive("A"))
+    targetDir := GetActiveExplorerPath(hwnd)
+    if (targetDir == "") {
+        ShowTip("⚠️ 无法识别当前资源管理器目录路径")
+        return
+    }
+    Run("powershell.exe", targetDir)
+}
+
+/**
+ * 功能 4：在当前目录下唤起 CMD
+ */
+Action_OpenCMD(targetHwnd := 0) {
+    hwnd := targetHwnd ? targetHwnd : (g_TargetHwnd ? g_TargetHwnd : WinActive("A"))
+    targetDir := GetActiveExplorerPath(hwnd)
+    if (targetDir == "") {
+        ShowTip("⚠️ 无法识别当前资源管理器目录路径")
+        return
+    }
+    Run("cmd.exe", targetDir)
 }
 
 
@@ -114,48 +144,57 @@ Action_YourNewFeature() {
 ; ==============================================================================
 
 /**
- * 精准获取当前激活资源管理器窗口/活动标签页的真实路径
+ * 精准获取指定资源管理器窗口当前激活标签页的真实路径
  */
-GetActiveExplorerPath() {
-    ; 1. 桌面环境判断
-    if WinActive("ahk_class Progman") or WinActive("ahk_class WorkerW") {
-        return A_Desktop
-    }
-
-    ; 2. 获取当前获得焦点的窗口句柄
-    activeHwnd := WinActive("A")
-    if !activeHwnd
+GetActiveExplorerPath(targetHwnd := 0) {
+    hwnd := targetHwnd ? targetHwnd : WinActive("A")
+    if !hwnd
         return ""
 
-    winTitle := WinGetTitle(activeHwnd)
+    ; 1. 桌面环境判断
+    try {
+        winClass := WinGetClass(hwnd)
+        if (winClass ~= "Progman|WorkerW") {
+            return A_Desktop
+        }
+    }
+
+    ; 2. 获取 Windows 11 当前活动 Tab 的控件句柄
+    ; Win 11 中置顶的活动标签页句柄为 ShellTabWindowClass1
+    activeTab := 0
+    try activeTab := ControlGetHwnd("ShellTabWindowClass1", hwnd)
+    catch
+        try activeTab := ControlGetHwnd("TabWindowClass1", hwnd)
+
     shell := ComObject("Shell.Application")
-    matchedWindows := []
 
-    ; 收集属于当前活动窗口的所有 Shell 视图对象
-    for window in shell.Windows {
+    ; 3. 遍历 Shell 视图对象，精确定位活动标签
+    for w in shell.Windows {
         try {
-            if (window.hwnd == activeHwnd) {
-                matchedWindows.Push(window)
+            if (w.hwnd != hwnd)
+                continue
+
+            if activeTab {
+                ; 通过 IShellBrowser::GetWindow (vtable 索引 3) 获取该 Tab 对象的真实句柄并比对
+                static IID_IShellBrowser := "{000214E2-0000-0000-C000-000000000046}"
+                shellBrowser := ComObjQuery(w, IID_IShellBrowser, IID_IShellBrowser)
+                ComCall(3, shellBrowser, "uint*", &thisTab := 0)
+                if (thisTab != activeTab)
+                    continue
             }
+
+            path := w.Document.Folder.Self.Path
+            if (path != "")
+                return path
         }
     }
 
-    ; 单窗口直接返回
-    if (matchedWindows.Length == 1) {
-        return matchedWindows[1].Document.Folder.Self.Path
-    }
-
-    ; 兼容 Win11 多标签页：遍历窗口，匹配标题与文件夹名称相符的活动标签
-    if (matchedWindows.Length > 1) {
-        for tabItem in matchedWindows {
-            try {
-                folderName := tabItem.Document.Folder.Self.Name
-                if (folderName != "" && InStr(winTitle, folderName)) {
-                    return tabItem.Document.Folder.Self.Path
-                }
-            }
+    ; 4. 容错备用：如果未匹配到标签页（例如未启用多标签的旧版本），返回该窗口的第一个有效路径
+    for w in shell.Windows {
+        try {
+            if (w.hwnd == hwnd && w.Document.Folder.Self.Path != "")
+                return w.Document.Folder.Self.Path
         }
-        return matchedWindows[1].Document.Folder.Self.Path
     }
 
     return ""
