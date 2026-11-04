@@ -20,11 +20,12 @@ ToolsMenu.Add("💻 打开 CMD`tCtrl+Alt+C",        (*) => Action_OpenCMD())
 ; 2. 窗口范围与触发绑定
 ; ==============================================================================
 
+; 仅在鼠标指向文件列表时截获中键，标签栏等区域保留原生行为
+#HotIf GetToolsMenuTarget()
+MButton::ShowToolsMenu()
+
 ; 仅在资源管理器及桌面环境中生效
 #HotIf WinActive("ahk_class CabinetWClass") or WinActive("ahk_class ExploreWClass") or WinActive("ahk_class Progman") or WinActive("ahk_class WorkerW")
-
-; --- 呼出菜单：鼠标滚轮中键单击 ---
-MButton::ShowToolsMenu()
 
 ; --- 独立直达快捷键 ---
 ^!z::Action_CopyFileName()    ; Ctrl + Alt + Z
@@ -43,19 +44,26 @@ MButton::ShowToolsMenu()
  * 弹出菜单前强制激活并锁定鼠标所在的窗口
  */
 ShowToolsMenu() {
+    global g_TargetHwnd
+    ; 按下时确定目标，避免释放中键前鼠标移动导致目标改变
+    hwnd := GetToolsMenuTarget()
     KeyWait "MButton"
+    if !hwnd
+        return
 
-    MouseGetPos ,, &hoverHwnd
-    if hoverHwnd && (WinGetClass(hoverHwnd) ~= "CabinetWClass|ExploreWClass|Progman|WorkerW") {
-        WinActivate("ahk_id " hoverHwnd)
-        WinWaitActive("ahk_id " hoverHwnd,, 0.5) ; 显式等待窗口就绪，避免异步焦点延迟
-        global g_TargetHwnd := hoverHwnd
-    } else {
-        global g_TargetHwnd := WinActive("A")
+    try {
+        WinActivate("ahk_id " hwnd)
+        if !WinWaitActive("ahk_id " hwnd,, 0.5) {
+            ShowTip("⚠️ 无法激活目标窗口，请重试")
+            return
+        }
+        g_TargetHwnd := hwnd
+        ToolsMenu.Show()
+    } catch as err {
+        ShowTip("⚠️ 无法打开工具菜单：`n" err.Message)
+    } finally {
+        g_TargetHwnd := 0
     }
-
-    ToolsMenu.Show()
-    global g_TargetHwnd := 0 ; 菜单执行完毕后重置锁定的句柄
 }
 
 
@@ -68,30 +76,58 @@ ShowToolsMenu() {
  */
 Action_CopyFileName(targetHwnd := 0) {
     hwnd := targetHwnd ? targetHwnd : (g_TargetHwnd ? g_TargetHwnd : WinActive("A"))
-    if hwnd
+    copied := false
+    clipboardChanged := false
+    try {
+        if !hwnd
+            throw Error("未找到目标窗口")
         WinActivate("ahk_id " hwnd)
+        if !WinWaitActive("ahk_id " hwnd,, 0.5)
+            throw Error("无法激活目标窗口")
 
-    A_Clipboard := ""
-    Send "^+c" ; 模拟 Win11 路径复制
-    
-    if !ClipWait(0.6) {
-        ShowTip("⚠️ 未检测到选中的文件，请先鼠标单击选中")
-        return
-    }
-    
-    result := ""
-    Loop Parse A_Clipboard, "`n", "`r" {
-        cleanPath := StrReplace(A_LoopField, '"', '')
-        if (cleanPath != "") {
+        savedClipboard := ClipboardAll()
+        A_Clipboard := ""
+        clipboardChanged := true
+        Send "^+c" ; 模拟 Win11 路径复制
+
+        if !ClipWait(0.6) {
+            ShowTip("⚠️ 未检测到选中的文件，请先鼠标单击选中")
+            return
+        }
+
+        result := ""
+        Loop Parse A_Clipboard, "`n", "`r" {
+            cleanPath := Trim(A_LoopField, '"')
+            if (cleanPath == "")
+                continue
+            ; 地址栏、重命名框中的普通文本不应当作文件路径处理
+            if !RegExMatch(cleanPath, "i)^(?:[a-z]:\\|\\\\[^\\]+\\[^\\]+(?:\\|$))") {
+                ShowTip("⚠️ 未获取到有效文件路径，请先选中文件")
+                return
+            }
             SplitPath cleanPath, &fileName
+            if (fileName == "") {
+                ShowTip("⚠️ 未获取到有效文件名")
+                return
+            }
             result .= fileName "`n"
         }
-    }
-    result := RTrim(result, "`n")
-    
-    if (result != "") {
+        result := RTrim(result, "`n")
+        if (result == "") {
+            ShowTip("⚠️ 未检测到选中的文件")
+            return
+        }
         A_Clipboard := result
+        copied := true
         ShowTip("✅ 已复制文件名：`n" result)
+    } catch as err {
+        ShowTip("⚠️ 复制文件名失败：`n" err.Message)
+    } finally {
+        if (clipboardChanged && !copied) {
+            try A_Clipboard := savedClipboard
+            catch as err
+                ShowTip("⚠️ 剪贴板恢复失败：`n" err.Message, -4000)
+        }
     }
 }
 
@@ -99,49 +135,87 @@ Action_CopyFileName(targetHwnd := 0) {
  * 功能 2：在目标窗口真实路径下运行 Repomix
  */
 Action_RunRepomix(targetHwnd := 0) {
-    hwnd := targetHwnd ? targetHwnd : (g_TargetHwnd ? g_TargetHwnd : WinActive("A"))
-    targetDir := GetActiveExplorerPath(hwnd)
-    if (targetDir == "") {
-        ShowTip("⚠️ 无法识别当前资源管理器目录路径")
-        return
+    ; 目录通过 Run 的 WorkingDir 传入，不拼接进 PowerShell 代码。
+    ; 使用 npx.cmd，避免 npx.ps1 被 PowerShell 执行策略拦截。
+    script := "
+    (
+    Set-Location -LiteralPath ([Environment]::CurrentDirectory) -ErrorAction Stop
+    if (-not (Get-Command npx.cmd -CommandType Application -ErrorAction SilentlyContinue)) {
+        Write-Host 'npx.cmd was not found. Install Node.js and check PATH.' -ForegroundColor Red
+    } else {
+        & npx.cmd repomix --style markdown
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host ('Repomix failed (exit code {0}). See output above.' -f $LASTEXITCODE) -ForegroundColor Red
+        }
     }
-
-    ShowTip("🚀 正在启动 Repomix...`n" targetDir)
-    
-    cmd := 'powershell.exe -NoExit -Command "Set-Location \`"' targetDir '\`"; npx repomix --style markdown"'
-    Run(cmd, targetDir)
+    )"
+    command := '"' A_WinDir '\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NoExit -Command "' script '"'
+    if RunInExplorerDirectory(command, "Repomix", targetHwnd)
+        ShowTip("🚀 已打开 Repomix 控制台，请查看执行结果")
 }
 
 /**
  * 功能 3：在当前目录下唤起 PowerShell
  */
 Action_OpenPowerShell(targetHwnd := 0) {
-    hwnd := targetHwnd ? targetHwnd : (g_TargetHwnd ? g_TargetHwnd : WinActive("A"))
-    targetDir := GetActiveExplorerPath(hwnd)
-    if (targetDir == "") {
-        ShowTip("⚠️ 无法识别当前资源管理器目录路径")
-        return
-    }
-    Run("powershell.exe", targetDir)
+    ; PowerShell 启动时可能将含方括号的目录作为通配符处理，显式按字面值定位。
+    command := '"' A_WinDir '\System32\WindowsPowerShell\v1.0\powershell.exe" -NoExit -Command "Set-Location -LiteralPath ([Environment]::CurrentDirectory) -ErrorAction Stop"'
+    RunInExplorerDirectory(command, "PowerShell", targetHwnd)
 }
 
 /**
  * 功能 4：在当前目录下唤起 CMD
  */
 Action_OpenCMD(targetHwnd := 0) {
-    hwnd := targetHwnd ? targetHwnd : (g_TargetHwnd ? g_TargetHwnd : WinActive("A"))
-    targetDir := GetActiveExplorerPath(hwnd)
-    if (targetDir == "") {
-        ShowTip("⚠️ 无法识别当前资源管理器目录路径")
-        return
-    }
-    Run("cmd.exe", targetDir)
+    RunInExplorerDirectory('"' A_ComSpec '"', "CMD", targetHwnd)
 }
 
 
 ; ==============================================================================
 ; 5. 底层工具库（Utils）
 ; ==============================================================================
+
+/**
+ * 仅当鼠标位于 Shell 文件视图（含桌面图标区）时返回目标窗口。
+ * 不截获标签栏、地址栏、导航栏以及其他应用的中键。
+ */
+GetToolsMenuTarget() {
+    try {
+        MouseGetPos ,, &hwnd, &controlHwnd, 2
+        if !hwnd || !(WinGetClass(hwnd) ~= "^(CabinetWClass|ExploreWClass|Progman|WorkerW)$")
+            return 0
+        while controlHwnd && controlHwnd != hwnd {
+            if (WinGetClass(controlHwnd) == "SHELLDLL_DefView")
+                return hwnd
+            controlHwnd := DllCall("GetParent", "ptr", controlHwnd, "ptr")
+        }
+    }
+    return 0
+}
+
+/**
+ * 统一校验真实目录，并报告解析或进程启动失败。
+ */
+RunInExplorerDirectory(command, toolName, targetHwnd := 0) {
+    hwnd := targetHwnd ? targetHwnd : (g_TargetHwnd ? g_TargetHwnd : WinActive("A"))
+    try {
+        targetDir := GetActiveExplorerPath(hwnd)
+        if (targetDir == "" || !DirExist(targetDir)) {
+            ShowTip("⚠️ 当前不是可访问的文件夹，请进入实际目录后重试")
+            return false
+        }
+        ; CMD 不支持 UNC 工作目录，会悄悄退回 Windows 目录。
+        if (toolName == "CMD" && SubStr(targetDir, 1, 2) == "\\") {
+            ShowTip("⚠️ CMD 不支持直接使用网络共享目录，请改用 PowerShell")
+            return false
+        }
+        Run(command, targetDir)
+        return true
+    } catch as err {
+        ShowTip("⚠️ 无法启动 " toolName "：`n" err.Message, -4000)
+        return false
+    }
+}
 
 /**
  * 精准获取指定资源管理器窗口当前激活标签页的真实路径
@@ -178,7 +252,7 @@ GetActiveExplorerPath(targetHwnd := 0) {
                 ; 通过 IShellBrowser::GetWindow (vtable 索引 3) 获取该 Tab 对象的真实句柄并比对
                 static IID_IShellBrowser := "{000214E2-0000-0000-C000-000000000046}"
                 shellBrowser := ComObjQuery(w, IID_IShellBrowser, IID_IShellBrowser)
-                ComCall(3, shellBrowser, "uint*", &thisTab := 0)
+                ComCall(3, shellBrowser, "ptr*", &thisTab := 0)
                 if (thisTab != activeTab)
                     continue
             }
@@ -189,14 +263,7 @@ GetActiveExplorerPath(targetHwnd := 0) {
         }
     }
 
-    ; 4. 容错备用：如果未匹配到标签页（例如未启用多标签的旧版本），返回该窗口的第一个有效路径
-    for w in shell.Windows {
-        try {
-            if (w.hwnd == hwnd && w.Document.Folder.Self.Path != "")
-                return w.Document.Folder.Self.Path
-        }
-    }
-
+    ; 已检测到标签页却未匹配时，不退回其他标签，避免在错误目录执行命令。
     return ""
 }
 
