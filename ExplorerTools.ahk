@@ -135,7 +135,7 @@ Action_CopyFileName(targetHwnd := 0) {
  * 功能 2：在目标窗口真实路径下运行 Repomix
  */
 Action_RunRepomix(targetHwnd := 0) {
-    ; 目录通过 Run 的 WorkingDir 传入，不拼接进 PowerShell 代码。
+    ; 单独传入工作目录，不拼接进 PowerShell 代码。
     ; 使用 npx.cmd，避免 npx.ps1 被 PowerShell 执行策略拦截。
     script := "
     (
@@ -209,11 +209,42 @@ RunInExplorerDirectory(command, toolName, targetHwnd := 0) {
             ShowTip("⚠️ CMD 不支持直接使用网络共享目录，请改用 PowerShell")
             return false
         }
-        Run(command, targetDir)
+        RunWithFreshEnvironment(command, targetDir)
         return true
     } catch as err {
         ShowTip("⚠️ 无法启动 " toolName "：`n" err.Message, -4000)
         return false
+    }
+}
+
+; 每次为子进程重新读取系统和当前用户环境，避免继承常驻脚本启动时的旧 PATH。
+RunWithFreshEnvironment(command, targetDir) {
+    token := env := 0
+    ; TOKEN_QUERY | TOKEN_DUPLICATE
+    if !DllCall("Advapi32\OpenProcessToken", "Ptr", -1, "UInt", 0xA, "Ptr*", &token)
+        throw OSError()
+    try {
+        if !DllCall("Userenv\CreateEnvironmentBlock", "Ptr*", &env, "Ptr", token, "Int", false)
+            throw OSError()
+    } finally {
+        DllCall("CloseHandle", "Ptr", token)
+    }
+
+    try {
+        ; CreateProcessW 需要可写命令行，工作目录独立传入。
+        cmdLine := Buffer(StrPut(command, "UTF-16"))
+        StrPut(command, cmdLine, "UTF-16")
+        startup := Buffer(A_PtrSize == 8 ? 104 : 68, 0)
+        NumPut("UInt", startup.Size, startup)
+        info := Buffer(2 * A_PtrSize + 8, 0)
+        ; CREATE_UNICODE_ENVIRONMENT | CREATE_NEW_CONSOLE
+        if !DllCall("CreateProcessW", "Ptr", 0, "Ptr", cmdLine, "Ptr", 0, "Ptr", 0,
+            "Int", false, "UInt", 0x410, "Ptr", env, "Str", targetDir, "Ptr", startup, "Ptr", info)
+            throw OSError()
+        DllCall("CloseHandle", "Ptr", NumGet(info, 0, "Ptr"))
+        DllCall("CloseHandle", "Ptr", NumGet(info, A_PtrSize, "Ptr"))
+    } finally {
+        DllCall("Userenv\DestroyEnvironmentBlock", "Ptr", env)
     }
 }
 
